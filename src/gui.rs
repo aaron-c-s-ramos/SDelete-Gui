@@ -1,9 +1,6 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use eframe::egui::{
-    self, Color32, CornerRadius, FontId, RichText, Stroke, Style, TextStyle, Visuals,
-};
+use cpui::{App, Appearance, Bitmap, Color, Options, Theme, Ui};
 
 use crate::config::{
     Language, PassCount, RegistryScope, SDeleteConfig, ThemeMode, MAX_PASSES, MIN_PASSES,
@@ -14,41 +11,62 @@ use crate::sdelete_bin::{
     ensure_sdelete_binary, find_existing_sdelete, is_process_elevated, remove_managed_binary,
 };
 
-/// Global typography multiplier applied across all egui text styles.
+/// Global typography multiplier applied to the base theme font size.
 pub const FONT_SCALE: f32 = 1.5_f32;
 
-const BASE_HEADER_FONT_SIZE: f32 = 17.0_f32;
+const BASE_BODY_FONT_SIZE: f32 = 14.0_f32;
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+const LANGUAGE_OPTIONS: [(Language, &str); 3] = [
+    (Language::English, "English"),
+    (Language::Spanish, "Espanol"),
+    (Language::German, "Deutsch"),
+];
 
-/// Decodes the embedded PNG application icon into RGBA pixel data for the window viewport.
-pub fn load_app_icon() -> Option<egui::IconData> {
-    eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok()
+/// Decodes the embedded PNG application icon into RGBA pixel data.
+pub fn load_app_icon() -> Option<Bitmap> {
+    Bitmap::from_png(APP_ICON_PNG).ok()
 }
 
-/// Launches the eframe/egui configuration window.
-pub fn run_gui() -> eframe::Result {
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("SDelete Gui")
-        .with_inner_size([640.0, 616.0])
-        .with_min_inner_size([560.0, 580.0]);
+/// Returns the scaled body font size for the pilot theme.
+pub fn scaled_body_font_size() -> f32 {
+    BASE_BODY_FONT_SIZE * FONT_SCALE
+}
+
+/// Builds the light and dark themes with scaled typography and compact radius.
+fn build_themes() -> (Theme, Theme) {
+    let scaled_size = scaled_body_font_size();
+    let light = Theme::light()
+        .with_accent(Color::hex(0x2563EB))
+        .with_font_size(scaled_size)
+        .with_radius(3.0_f32);
+    let dark = Theme::dark()
+        .with_accent(Color::hex(0x2563EB))
+        .with_font_size(scaled_size)
+        .with_radius(3.0_f32);
+    (light, dark)
+}
+
+fn appearance_for(theme: ThemeMode) -> Appearance {
+    match theme {
+        ThemeMode::Dark => Appearance::Dark,
+        ThemeMode::Light => Appearance::Light,
+    }
+}
+
+/// Launches the CPUI configuration window.
+pub fn run_gui() -> Result<(), cpui::Error> {
+    let app = SDeleteGuiApp::new();
+    let (light, dark) = build_themes();
+    let mut options = Options::new("SDelete Gui")
+        .size(640.0_f32, 740.0_f32)
+        .min_size(560.0_f32, 700.0_f32)
+        .appearance(appearance_for(app.config.theme))
+        .themes(light, dark);
     if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+        options = options.icon(icon);
     }
 
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "SDelete Gui",
-        options,
-        Box::new(|cc| {
-            let app = SDeleteGuiApp::new();
-            apply_style(&cc.egui_ctx, app.config.theme);
-            Ok(Box::new(app))
-        }),
-    )
+    cpui::run(options, app)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,98 +176,67 @@ impl SDeleteGuiApp {
     }
 }
 
-impl eframe::App for SDeleteGuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App for SDeleteGuiApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
         let strings = strings_for(self.config.language);
+        let mut toggle_theme = false;
+        let mut save_config = false;
+        let mut run_enable = false;
+        let mut run_disable = false;
 
-        egui::TopBottomPanel::top("header_bar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 40.0_f32),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().interact_size.y = 36.0_f32;
-                    ui.label(
-                        RichText::new(strings.app_title)
-                            .strong()
-                            .size(BASE_HEADER_FONT_SIZE * FONT_SCALE),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = match self.config.theme {
-                            ThemeMode::Dark => strings.theme_light,
-                            ThemeMode::Light => strings.theme_dark,
-                        };
+        let status_color = match (self.status_kind, self.config.theme) {
+            (StatusKind::Success, ThemeMode::Dark) => Color::hex(0x4ADE80),
+            (StatusKind::Success, ThemeMode::Light) => Color::hex(0x15803D),
+            (StatusKind::Error, ThemeMode::Dark) => Color::hex(0xF87171),
+            (StatusKind::Error, ThemeMode::Light) => Color::hex(0xB91C1C),
+            (StatusKind::Neutral, ThemeMode::Dark) => Color::hex(0xCBD5E1),
+            (StatusKind::Neutral, ThemeMode::Light) => Color::hex(0x334155),
+        };
+
+        let theme_label = match self.config.theme {
+            ThemeMode::Dark => strings.theme_light,
+            ThemeMode::Light => strings.theme_dark,
+        };
+
+        ui.column().w_fill().h_fill().p(16).gap(10).children(|ui| {
+            // Header row holds the title, language selector, and theme toggle.
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .children(|ui| {
+                    ui.title(strings.app_title);
+                    ui.row().items_center().gap(8).children(|ui| {
                         if ui
-                            .add(
-                                egui::Button::new(theme_label)
-                                    .min_size(egui::vec2(76.0_f32, 36.0_f32)),
-                            )
-                            .clicked()
+                            .select(&mut self.config.language, &LANGUAGE_OPTIONS)
+                            .w(130.0_f32)
+                            .changed()
                         {
-                            self.config.theme = match self.config.theme {
-                                ThemeMode::Dark => ThemeMode::Light,
-                                ThemeMode::Light => ThemeMode::Dark,
-                            };
-                            apply_style(ctx, self.config.theme);
-                            let _ = self.config.save();
+                            save_config = true;
                         }
-
-                        egui::ComboBox::from_id_salt("language_selector")
-                            .width(130.0)
-                            .selected_text(match self.config.language {
-                                Language::English => "English",
-                                Language::Spanish => "Espanol",
-                                Language::German => "Deutsch",
-                            })
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.language,
-                                        Language::English,
-                                        "English",
-                                    )
-                                    .changed()
-                                {
-                                    let _ = self.config.save();
-                                }
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.language,
-                                        Language::Spanish,
-                                        "Espanol",
-                                    )
-                                    .changed()
-                                {
-                                    let _ = self.config.save();
-                                }
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.language,
-                                        Language::German,
-                                        "Deutsch",
-                                    )
-                                    .changed()
-                                {
-                                    let _ = self.config.save();
-                                }
-                            });
+                        if ui.button(theme_label).outline().clicked() {
+                            toggle_theme = true;
+                        }
                     });
-                },
-            );
-            ui.add_space(6.0);
-        });
+                });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.separator();
 
-            ui.horizontal(|ui| {
-                ui.label(strings.passes_label);
-                let mut raw_passes = self.config.passes.get();
+            // Overwrite pass count input.
+            ui.row().items_center().gap(8).children(|ui| {
+                ui.text(strings.passes_label);
+                let mut raw_passes = u32::from(self.config.passes.get());
                 if ui
-                    .add(egui::DragValue::new(&mut raw_passes).range(MIN_PASSES..=MAX_PASSES))
+                    .number_input(
+                        &mut raw_passes,
+                        u32::from(MIN_PASSES)..=u32::from(MAX_PASSES),
+                    )
+                    .step(1_u32)
+                    .w(110.0_f32)
                     .changed()
                 {
-                    self.config.passes = PassCount::clamped(u32::from(raw_passes));
+                    self.config.passes = PassCount::clamped(raw_passes);
                 }
             });
 
@@ -270,142 +257,84 @@ impl eframe::App for SDeleteGuiApp {
             );
             ui.checkbox(&mut self.config.enable_audit_log, strings.enable_audit_log);
 
-            ui.add_enabled_ui(self.config.enable_audit_log, |ui| {
-                ui.label(strings.log_file_path);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.log_path_input)
-                        .desired_width(f32::INFINITY),
-                );
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text(strings.log_file_path);
+                ui.text_input(&mut self.log_path_input)
+                    .disabled(!self.config.enable_audit_log);
             });
 
             ui.separator();
 
-            ui.label(strings.scope_label);
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(
+            ui.text(strings.scope_label);
+            ui.row().gap(16).flex_wrap().children(|ui| {
+                ui.radio(
                     &mut self.config.registry_scope,
                     RegistryScope::CurrentUser,
                     strings.scope_current_user,
                 );
-                ui.radio_value(
+                ui.radio(
                     &mut self.config.registry_scope,
                     RegistryScope::AllUsers,
                     strings.scope_all_users,
                 );
             });
             if self.config.registry_scope == RegistryScope::AllUsers && !self.is_admin {
-                ui.label(
-                    RichText::new(strings.admin_required_note)
-                        .color(Color32::from_rgb(217, 119, 6)),
-                );
+                ui.text(strings.admin_required_note)
+                    .text_color(Color::hex(0xD97706));
             }
 
             ui.separator();
 
             match &self.sdelete_path {
                 Some(path) => {
-                    ui.label(format!("{} {}", strings.sdelete_found, path.display()));
+                    ui.text(format_args!("{} {}", strings.sdelete_found, path.display()));
                 }
                 None => {
-                    ui.label(strings.sdelete_missing);
+                    ui.text(strings.sdelete_missing);
                 }
             }
 
-            ui.add_space(6.0);
-
-            ui.columns(2, |cols| {
-                if cols[0]
-                    .add_sized(
-                        [cols[0].available_width(), 44.0],
-                        egui::Button::new(strings.enable_button),
-                    )
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui
+                    .button(strings.enable_button)
+                    .primary()
+                    .w_fill()
                     .clicked()
                 {
-                    self.handle_enable();
+                    run_enable = true;
                 }
-                if cols[1]
-                    .add_sized(
-                        [cols[1].available_width(), 44.0],
-                        egui::Button::new(strings.disable_button),
-                    )
+                if ui
+                    .button(strings.disable_button)
+                    .outline()
+                    .w_fill()
                     .clicked()
                 {
-                    self.handle_disable();
+                    run_disable = true;
                 }
             });
 
-            ui.add_space(6.0);
-
-            let status_color = match (self.status_kind, self.config.theme) {
-                (StatusKind::Success, ThemeMode::Dark) => Color32::from_rgb(74, 222, 128),
-                (StatusKind::Success, ThemeMode::Light) => Color32::from_rgb(21, 128, 61),
-                (StatusKind::Error, ThemeMode::Dark) => Color32::from_rgb(248, 113, 113),
-                (StatusKind::Error, ThemeMode::Light) => Color32::from_rgb(185, 28, 28),
-                (StatusKind::Neutral, ThemeMode::Dark) => Color32::from_rgb(203, 213, 225),
-                (StatusKind::Neutral, ThemeMode::Light) => Color32::from_rgb(51, 65, 85),
-            };
-            ui.label(RichText::new(&self.status_message).color(status_color));
-
-            ui.add_space(4.0);
-            ui.label(RichText::new(strings.ssd_caveat_note).weak().small());
+            ui.text(&self.status_message).text_color(status_color);
+            ui.text(strings.ssd_caveat_note).muted().text_sm();
         });
+
+        if toggle_theme {
+            self.config.theme = match self.config.theme {
+                ThemeMode::Dark => ThemeMode::Light,
+                ThemeMode::Light => ThemeMode::Dark,
+            };
+            ui.set_appearance(appearance_for(self.config.theme));
+            save_config = true;
+        }
+        if save_config {
+            let _ = self.config.save();
+        }
+        if run_enable {
+            self.handle_enable();
+        }
+        if run_disable {
+            self.handle_disable();
+        }
     }
-}
-
-/// Scales every default egui text style by FONT_SCALE.
-pub fn scaled_text_styles() -> BTreeMap<TextStyle, FontId> {
-    Style::default()
-        .text_styles
-        .into_iter()
-        .map(|(style, mut font_id)| {
-            font_id.size *= FONT_SCALE;
-            (style, font_id)
-        })
-        .collect()
-}
-
-/// Applies clean neutral dark or light visuals together with 1.5x scaled typography.
-fn apply_style(ctx: &egui::Context, theme: ThemeMode) {
-    let mut style = Style {
-        text_styles: scaled_text_styles(),
-        ..Default::default()
-    };
-
-    style.spacing.icon_width = 20.0_f32;
-    style.spacing.icon_width_inner = 10.0_f32;
-    style.spacing.button_padding = egui::vec2(10.0_f32, 6.0_f32);
-
-    let mut visuals = match theme {
-        ThemeMode::Dark => {
-            let mut v = Visuals::dark();
-            v.panel_fill = Color32::from_rgb(24, 26, 31);
-            v.window_fill = Color32::from_rgb(24, 26, 31);
-            v.widgets.inactive.bg_fill = Color32::from_rgb(38, 42, 50);
-            v.widgets.hovered.bg_fill = Color32::from_rgb(50, 56, 67);
-            v.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-            v
-        }
-        ThemeMode::Light => {
-            let mut v = Visuals::light();
-            v.panel_fill = Color32::from_rgb(255, 255, 255);
-            v.window_fill = Color32::from_rgb(255, 255, 255);
-            v.widgets.inactive.bg_fill = Color32::from_rgb(236, 239, 244);
-            v.widgets.hovered.bg_fill = Color32::from_rgb(220, 226, 234);
-            v.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225));
-            v
-        }
-    };
-
-    let radius = CornerRadius::same(3);
-    visuals.widgets.noninteractive.corner_radius = radius;
-    visuals.widgets.inactive.corner_radius = radius;
-    visuals.widgets.hovered.corner_radius = radius;
-    visuals.widgets.active.corner_radius = radius;
-    visuals.widgets.open.corner_radius = radius;
-
-    style.visuals = visuals;
-    ctx.set_style(style);
 }
 
 #[cfg(test)]
@@ -413,27 +342,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scaled_text_styles_multiplies_all_defaults_by_font_scale() {
-        let defaults = Style::default().text_styles;
-        let scaled = scaled_text_styles();
-        assert_eq!(defaults.len(), scaled.len());
-
-        for (key, base_font) in defaults {
-            let scaled_font = scaled.get(&key).expect("Scaled text style must exist.");
-            let expected = base_font.size * FONT_SCALE;
-            assert!(
-                (scaled_font.size - expected).abs() < 0.001_f32,
-                "Expected {expected} for {key:?}, got {}",
-                scaled_font.size
-            );
-        }
+    fn scaled_body_font_size_applies_font_scale() {
+        assert!((scaled_body_font_size() - BASE_BODY_FONT_SIZE * FONT_SCALE).abs() < 0.001_f32);
     }
 
     #[test]
     fn app_icon_decodes_to_256x256_rgba() {
         let icon = load_app_icon().expect("Embedded PNG icon must decode.");
-        assert_eq!(icon.width, 256);
-        assert_eq!(icon.height, 256);
-        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert_eq!(icon.size(), (256, 256));
+        assert_eq!(icon.rgba().len(), 256 * 256 * 4);
     }
 }
